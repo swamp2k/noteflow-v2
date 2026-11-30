@@ -1,131 +1,129 @@
-﻿# NoteFlow â€” AI Assistant Onboarding Guide
+# NoteFlow — AI Assistant Onboarding Guide
 
-This file tells you everything you need to work on the NoteFlow codebase. Read it fully before making any changes.
+This file is the single source of truth for working on the NoteFlow codebase. Read it fully before making any changes.
 
 ---
 
-## Keeping This File Current
+## Keeping This File & Session Logs Current
 
-**Update CLAUDE.md as part of every change.** When you add a feature, change a data model, rename a function, update a setting key, or alter a pattern â€” update the relevant section here in the same commit. This file is the single source of truth for the next assistant; stale docs cause bugs.
+**Update `AGENTS.md` as part of every architectural or structural change.** When you add a feature, change a data model, rename a function, add/remove a setting key, add a route, bump the service worker version, or alter a frontend/backend pattern — update the relevant section here in the same commit. Do **not** add project-specific guidance to `CLAUDE.md` (it points directly to `@AGENTS.md`).
 
 Specifically update when:
-- A new DB column is added (update the schema section and notes table docs)
-- A settings key is added, renamed, or removed (update the settings keys list)
-- A new route is added to a handler (update the handler's comment in the repo structure)
-- A frontend pattern changes (update Key Frontend Patterns)
-- A common mistake is discovered (add it to Common Mistakes)
-- The service worker version is bumped (update the File Reference)
-- The boot sequence changes (update Boot Sequence)
+- A new D1 table or column is added (also update `schema.sql` reference)
+- A settings key is added, renamed, or removed
+- A new route is added to a worker handler
+- A frontend pattern, script load order, or boot sequence changes
+- A common mistake or invariant is discovered
+- The service worker version is bumped (keep all 3 SW copies byte-identical)
+
+### Session Coordination & Hivemind Log
+- Read `AGENTS.md`, `docs/AGENT_LOG.md`, and `NOW.md` at the start of each session.
+- Update `NOW.md` before ending a session when active task state changes, preserving relevant existing content.
+- Append a concise entry to `docs/AGENT_LOG.md` (Date, Agent used, Summary of changes, Gotchas/Decisions, Next steps) before finishing or handing off work.
+- Leave nested instruction files unchanged unless explicitly directed otherwise.
 
 ---
 
 ## What This Project Is
 
-NoteFlow is a personal PWA note-taking app for one user (Martin, martin@jeppesen.cc). It runs entirely on Cloudflare infrastructure. There is no framework, no bundler, no npm dependencies in the frontend â€” everything is vanilla JS, HTML, and CSS.
+NoteFlow is a personal PWA note-taking, task, and tracker app for a single user (`martin@jeppesen.cc`). It runs on Cloudflare infrastructure:
+- **Frontend (`public/`)**: Vanilla HTML, CSS, and JS hosted on Cloudflare Pages (no framework, no bundler, no frontend npm dependencies).
+- **Backend (`worker/`)**: Cloudflare Worker (ES modules) backed by D1, R2, and Cloudflare Email Routing.
+- **Android Companion (`noteflow-widget/`)**: Expo / React Native home-screen widget app.
 
-**Live URL:** https://notes.jeppesen.cc
+**Live URLs:**
+- PWA: `https://notes.jeppesen.cc` (CNAME → `noteflow-v2.pages.dev`)
+- API Worker: `https://noteflow-api.jeppesen.cc`
 
 ---
 
 ## Repository Structure
 
-```
+```text
 noteflow-v2/
-â”œâ”€â”€ noteflow-widget/           â† Android companion app (Expo / React Native)
-â”‚   â”œâ”€â”€ app/                   â† Expo Router screens
-â”‚   â”‚   â”œâ”€â”€ _layout.tsx        â† Root layout (ErrorBoundary + custom header; uses <Slot/>, NOT <Stack/> â€” Stack's SceneView crashed on boot)
-â”‚   â”‚   â””â”€â”€ index.tsx          â† Setup screen (API URL + App URL + token entry, test connection)
-â”‚   â”œâ”€â”€ widget/
-â”‚   â”‚   â”œâ”€â”€ TasksWidget.tsx    â† Widget UI (FlexWidget/ListWidget from react-native-android-widget); deep links use the App URL; accepts textSize prop
-â”‚   â”‚   â”œâ”€â”€ tasksBridge.ts     â† fetchTasks() (uses API URL), getTextSize(), formatDue()/isOverdue() (operate on Task.due ISO string, mirror PWA relativeDue: "N days"/"N wks"/"N mo"); Task.subject (not priority)
-â”‚   â”‚   â””â”€â”€ widgetTaskHandler.ts â† registerWidgetTaskHandler + WorkManager background refresh (expo-task-manager + expo-background-task); also imported by _layout.tsx to re-register on app open
-â”‚   â”œâ”€â”€ constants/theme.ts     â† Color palette
-â”‚   â”œâ”€â”€ app.json               â† Expo config (react-native-android-widget + expo-background-task plugins; needs `widgetTaskHandler` path)
-â”‚   â””â”€â”€ package.json           â† Expo SDK ^56.0.0, react-native-android-widget 0.17.1, expo-task-manager/expo-background-task ~56.0.19, AsyncStorage
-â”‚
-â”‚   Android widget config (AsyncStorage keys, set on the setup screen):
-â”‚     â€¢ noteflow_api_url  â€” API base for fetching tasks   (https://noteflow-api.jeppesen.cc)
-â”‚     â€¢ noteflow_app_url  â€” App base for task deep links   (https://notes.jeppesen.cc, the PWA)
-â”‚     â€¢ noteflow_token    â€” widget token (from Settings â†’ Android Widget)
-â”‚     â€¢ noteflow_url      â€” legacy single-URL key, kept in sync with api_url for back-compat
-â”‚     â€¢ noteflow_text_size â€” widget font scale: 'small' | 'medium' | 'large' (default 'medium')
-â”‚   The API and the PWA live on DIFFERENT subdomains. fetchTasks() uses api_url;
-â”‚   widget deep links (#/task/:id, #/new-task, #/tasks) use app_url so they open the PWA.
-â”‚   The /api/widget/tasks path must have a Cloudflare Access *Bypass* policy (Everyone)
-â”‚   on whichever host the widget calls, or CF Access returns its HTML login page (â†’ JSON parse error).
-â”‚
-â”‚   Widget refresh behaviour:
-â”‚     The widget uses WorkManager (via expo-background-task) for reliable background refresh,
-â”‚     scheduled at ~30-minute intervals. Android may defer wakeups further to save battery;
-â”‚     this is expected. On first setup (Save & Test), registerWidgetRefresh() registers the
-â”‚     WorkManager job; _layout.tsx re-registers on every app open as insurance against the OS
-â”‚     dropping the registration after a force-stop.
-â”‚     The â†º refresh button was removed â€” Android 12+ background process restrictions
-â”‚     prevent reliable headless task startup from a widget tap.
-â”‚     Users can pull down on the setup screen to confirm API connectivity (shows live task count).
-â”‚     For best reliability, disable battery optimization:
-â”‚     Settings â†’ Apps â†’ NoteFlow Widget â†’ Battery â†’ Unrestricted.
-â”‚
-â”‚   Alternative front-end â€” KWGT: KWGT (Kustom Widget Maker) can render the same tasks by
-â”‚     fetching GET /api/widget/tasks?token=...&tzoffset=<min> directly (token in query string,
-â”‚     no headers). No backend beyond that endpoint is required. Setup guide: docs/kwgt-setup.md.
-â”œâ”€â”€ worker/                    â† Cloudflare Worker (ES modules)
-â”‚   â”œâ”€â”€ index.js               â† Router only â€” imports handlers, orchestrates auth
-â”‚   â”œâ”€â”€ lib/
-â”‚   â”‚   â”œâ”€â”€ utils.js           â† nanoid, extractTags, corsHeaders, openCors, json, jsonOpen, err, errOpen, sha256hex
-â”‚   â”‚   â”œâ”€â”€ auth.js            â† checkPartnerPassword, resolveModel, verifyJWT, ensureUser
-â”‚   â”‚   â”œâ”€â”€ ai.js              â† ensureTagEmbeddingsTable, buildTrackerContext, callTrackerAI, callPartnerAI, shouldIndex, indexDocument
-â”‚   â”‚   â””â”€â”€ notifications.js   â† runTaskNotifications(env) â€” per-task notification cron handler
-â”‚   â””â”€â”€ handlers/
-â”‚       â”œâ”€â”€ notes.js           â† /api/notes, /api/notes/:id, /api/notes/:id/complete, /api/notes/version, /api/notes/tag-contexts
-â”‚       â”œâ”€â”€ tags.js            â† /api/tags, /api/tags/graph
-â”‚       â”œâ”€â”€ attachments.js     â† /api/attachments, /api/attachments/:id, /api/admin/reindex
-â”‚       â”œâ”€â”€ tracker.js         â† /api/trackers, /api/trackers/:id, etc.
-â”‚       â”œâ”€â”€ partner.js         â† /partner page, /api/partner/:token/*, /api/trackers/:id/partner-tokens
-â”‚       â”œâ”€â”€ widget.js          â† /api/widget/tasks (GET public), /api/widget/tasks/:id/complete (POST public, widget-token auth, for Make.com bidirectional sync), /api/widget/token (GET/POST/DELETE, auth), /api/widget/token/full (GET, auth = full token reveal); ical.js -> /api/ical/tasks.ics (public, widget-token auth, iCalendar feed of tasks with a due_date)
-â”‚       â”œâ”€â”€ user.js            â† /api/boot, /api/me, /api/user/settings
-â”‚       â”œâ”€â”€ search.js          â† /api/search, /api/notes/autotag
-â”‚       â”œâ”€â”€ email.js           â† /api/email/send
-â”‚       â”œâ”€â”€ push.js            â† /api/push/vapid-key (GET), /api/push/subscribe (POST, DELETE)
-â”‚       â”œâ”€â”€ project-ai.js      â† /api/project-ai (project context AI panel)
-â”‚       â”œâ”€â”€ email-inbound.js   â† handleInboundEmail() â€” Cloudflare Email Routing handler (email() export)
-â”‚       â””â”€â”€ public.js          â† service-worker.js, icons, manifest, /api/public/note/:id (shared note HTML), /api/public/notes/:id (JSON), /api/public/attachments/:id
-â”œâ”€â”€ wrangler.toml              â† Worker deployment config; includes [triggers] crons = ["0 * * * *"]
-â”œâ”€â”€ service-worker.js          â† Source for the browser service worker
-â”œâ”€â”€ schema.sql                 â† D1 schema reference (never auto-run)
-â””â”€â”€ public/                    â† Cloudflare Pages (deployed as static files)
-    â”œâ”€â”€ index.html             â† Main notes app (no inline JS)
-    â”œâ”€â”€ tracker.html           â† Tracker feature (standalone page)
-    â”œâ”€â”€ tagcloud.html          â† Tag Cloud / Semantic / Embeddings (standalone)
-    â”œâ”€â”€ nav.js                 â† Shared sidebar â€” loaded by all three pages
-    â”œâ”€â”€ service-worker.js      â† Browser service worker (v27)
-    â””â”€â”€ js/                    â† Frontend JS modules (plain <script> tags, shared global scope)
-        â”œâ”€â”€ state.js           â† All global state variables (API_BASE, SHARE_BASE, allMemos, settings, etc.)
-        â”œâ”€â”€ api.js             â† getCFToken, authHeaders, apiGet, apiPatch, apiPost, apiDelete, uploadAttachment
-        â”œâ”€â”€ utils.js           â† attachmentUrl, isImageAttachment, escHtml, fileIcon, toast, formatDate
-        â”œâ”€â”€ cache.js           â† getCachedVersion, setCachedVersion, clearNotesCache, saveNotesCache, loadNotesCache, getAttachmentBlob, prefetchOfflineCache
-        â”œâ”€â”€ settings.js        â† saveSettings, loadSettings, applyTheme, applyFeedWidth, applyFontFamily, syncSettingsControls, initSettingsControls
-        â”œâ”€â”€ email.js           â† sendNoteByEmail
-        â”œâ”€â”€ account.js         â† renderTrackerNav, loadTrackers, loadAccountInfo
-        â”œâ”€â”€ composer.js        â† aiTags, addFile, renderImagePreviews, mdInsert, attachMdToolbar, setupComposer IIFE
-        â”œâ”€â”€ notes.js           â† loadMemos, fetchAllMemos, getViewTitle, toggleArchive, confirmDelete, renderFeed, updateCard, removeCard
-        â”œâ”€â”€ card.js            â† buildCard, makeActionBtn, openProjectPopover, openMorePopover, toggleTag, openShareModal
-        â”œâ”€â”€ tasks.js           â† renderTasksFeed, openTasksOverlay, closeTasksOverlay, openTaskDetail, quickAddTask, completeTask, saveTaskFields, buildTaskCard, buildTaskRow
-        â”œâ”€â”€ lightbox.js        â† openLightbox, openFilePreview, renderLightbox, closeLightbox, touch/zoom IIFE
-        â”œâ”€â”€ view-nav.js        â† renderProjectsNav, initCollapsibleSections, switchView, initNavItems, infiniteObserver
-        â”œâ”€â”€ offline.js         â† ensureOfflineUI, setOffline, updateQueueBadge, checkSharePending
-        â”œâ”€â”€ project-ai.js      â† project AI panel rendering (shown when viewing a project tag)
-        â”œâ”€â”€ push.js            â† subscribeToPush, unsubscribeFromPush (Web Push)
-        â””â”€â”€ app.js             â† marked.use() config, initAuth(), boot sequence, SW registration
+├── AGENTS.md                   ← Single source of truth for AI assistants
+├── CLAUDE.md                   ← Stub pointing to @AGENTS.md
+├── NOW.md                      ← Active session handoff bookmark
+├── wrangler.toml               ← Cloudflare Worker & Pages build config
+├── package.json                ← Root Worker runtime deps (postal-mime, claude)
+├── schema.sql                  ← D1 schema reference (never auto-run)
+├── service-worker.js           ← Root copy of browser SW (must match public/service-worker.js & worker/handlers/public.js)
+├── worker.js                   ← Legacy unreferenced monolith (wrangler.toml main is worker/index.js; do not edit)
+├── .github/workflows/
+│   └── widget-build.yml        ← EAS Android preview APK workflow (triggers on main push to noteflow-widget/**)
+├── docs/
+│   ├── AGENT_LOG.md            ← Cross-session agent handoff log
+│   └── kwgt-setup.md           ← KWGT Android widget setup guide
+├── documentation/
+│   └── NOTEFLOW-DOCS.md        ← Historical v1.4 architecture reference
+├── worker/                     ← Cloudflare Worker (ES modules, entry: worker/index.js)
+│   ├── index.js                ← Router + fetch(), scheduled() cron, and email() inbound handlers
+│   ├── lib/
+│   │   ├── utils.js            ← nanoid, extractTags, corsHeaders, openCors, json, jsonOpen, err, errOpen, sha256hex
+│   │   ├── auth.js             ← checkPartnerPassword, resolveModel, verifyJWT, ensureUser
+│   │   ├── ai.js               ← ensureTagEmbeddingsTable, buildTrackerContext, callTrackerAI, callPartnerAI, shouldIndex, indexDocument, buildProjectContext
+│   │   └── notifications.js    ← runTaskNotifications(env) — hourly per-task notification cron handler
+│   └── handlers/               ← 14 route handler modules
+│       ├── attachments.js      ← GET/POST /api/attachments, GET/DELETE /api/attachments/:id, GET /api/attachments/:id/index, POST /api/admin/reindex
+│       ├── email-inbound.js    ← handleInboundEmail() — Cloudflare Email Routing → email-task notes + attachments
+│       ├── email.js            ← POST /api/email/send (via Resend)
+│       ├── ical.js             ← GET /api/ical/tasks.ics (pre-auth, widget-token auth)
+│       ├── notes.js            ← GET/POST /api/notes, GET/PATCH/DELETE /api/notes/:id, PATCH /api/notes/:id/complete, GET /api/notes/version, POST /api/notes/tag-contexts
+│       ├── partner.js          ← Pre-auth: GET /partner, /api/partner/:token/*; Auth: /api/trackers/:id/partner-tokens
+│       ├── project-ai.js       ← GET/DELETE /api/projects/ai/conversation, POST /api/projects/ai
+│       ├── public.js           ← Pre-auth: /service-worker.js, /icon-*.png, /pwa/manifest.json, /api/public/note/:id (HTML), /api/public/notes/:id (JSON), /api/public/attachments/:id
+│       ├── push.js             ← GET /api/push/vapid-key, POST/DELETE /api/push/subscribe
+│       ├── search.js           ← POST /api/search, POST /api/notes/autotag
+│       ├── tags.js             ← GET /api/tags, GET /api/tags/graph, POST /api/tags/contexts, POST /api/tags/voyage-embed, GET /api/tags/embeddings/status, GET/PUT/DELETE /api/tags/embeddings
+│       ├── tracker.js          ← /api/trackers, /api/trackers/:id, /export, /notes, /conversation, /ai
+│       ├── user.js             ← GET /api/boot, GET /api/me, GET/PUT /api/user/settings
+│       └── widget.js           ← Pre-auth (widget token): GET /api/widget/tasks, POST /api/widget/tasks/:id/complete; Auth: GET /api/widget/token/full, GET/POST/DELETE /api/widget/token
+├── public/                     ← Cloudflare Pages static root (pages_build_output_dir = "public")
+│   ├── _redirects              ← Pages rewrite (/note/* -> /index.html 200)
+│   ├── index.html              ← Main notes/tasks app (no inline JS except marked/boot setup)
+│   ├── tracker.html            ← Standalone Tracker page
+│   ├── tagcloud.html           ← Standalone Tag Cloud / Semantic / Embeddings page
+│   ├── nav.js                  ← Shared sidebar — loaded by all three HTML pages
+│   ├── service-worker.js       ← Browser service worker (v27)
+│   └── js/                     ← 17 plain <script> modules sharing global window scope
+│       ├── state.js            ← Global state & config (API_BASE, SHARE_BASE, allMemos, settings, etc.)
+│       ├── api.js              ← getCFToken, authHeaders, apiGet, apiPatch, apiPost, apiDelete, uploadAttachment
+│       ├── utils.js            ← attachmentUrl, isImageAttachment, escHtml, fileIcon, toast, formatDate
+│       ├── cache.js            ← getCachedVersion, setCachedVersion, clearNotesCache, checkCacheVersion, saveNotesCache, loadNotesCache, saveTasksCache, loadTasksCache, getAttachmentBlob, prefetchOfflineCache
+│       ├── settings.js         ← saveSettings, saveSettingsNow, loadSettings, applyTheme, applyFeedWidth, applyFontFamily, syncSettingsControls, initSettingsControls
+│       ├── email.js            ← sendNoteByEmail
+│       ├── account.js          ← renderTrackerNav, loadTrackers, loadAccountInfo
+│       ├── composer.js         ← aiTags, addFile, renderImagePreviews, mdInsert, attachMdToolbar, setupComposer IIFE
+│       ├── notes.js            ← loadMemos, fetchAllMemos, getViewTitle, toggleArchive, confirmDelete, renderFeed, updateCard, removeCard
+│       ├── card.js             ← buildCard, makeActionBtn, openProjectPopover, openMorePopover, toggleTag, openShareModal, swipe-left IIFE
+│       ├── tasks.js            ← renderTasksFeed, openTasksOverlay, closeTasksOverlay, openTaskDetail, quickAddTask, completeTask, saveTaskFields, buildTaskCard, buildTaskRow
+│       ├── lightbox.js         ← openLightbox, openFilePreview, renderLightbox, closeLightbox, paste handler, touch/zoom IIFE
+│       ├── view-nav.js         ← renderProjectsNav, initCollapsibleSections, switchView, initNavItems, infiniteObserver
+│       ├── offline.js          ← ensureOfflineUI, setOffline, updateQueueBadge, checkSharePending
+│       ├── project-ai.js       ← initProjectAI, updateProjectAIVisibility, loadProjectConversation, sendProjectAI
+│       ├── push.js             ← subscribeToPush, unsubscribeFromPush (Web Push)
+│       └── app.js              ← marked.use() config, checkPublicShare, initAuth(), boot sequence, SW registration
+└── noteflow-widget/            ← Android companion app (Expo SDK ^56, RN 0.85, React 19)
+    ├── app.json                ← Expo config (package: cc.jeppesen.noteflow.widget, compileSdk 36, targetSdk 35, minSdk 26, react-native-android-widget + expo-background-task)
+    ├── eas.json                ← EAS build profiles (development APK, preview APK, production AAB)
+    ├── package.json            ← Scripts: start, android, build; react-native-android-widget ^0.20.3
+    ├── app/
+    │   ├── _layout.tsx         ← Root layout (ErrorBoundary + header; uses <Slot/>, NOT <Stack/> — Stack's SceneView crashed on boot; re-registers WorkManager task on open)
+    │   └── index.tsx           ← Setup screen (API URL + App URL + token + text size, Save & Test, pull-to-refresh check)
+    ├── constants/theme.ts      ← Color palette
+    └── widget/
+        ├── TasksWidget.tsx     ← Widget UI (FlexWidget/ListWidget; deep links via app_url; ↺ WIDGET_REFRESH button; textSize prop)
+        ├── tasksBridge.ts      ← fetchTasks() (api_url + AsyncStorage cache fallback), getTextSize(), formatDue()/isOverdue()
+        └── widgetTaskHandler.ts← registerWidgetTaskHandler + WorkManager background refresh (~30m minimumInterval)
 ```
 
 ---
 
-## Deployment
+## Deployment & Build Commands
 
-Both the worker and Pages frontend deploy **automatically on every push to `main`** of `github.com:swamp2k/noteflow-v2`.
+Both the Worker and Cloudflare Pages deploy **automatically on every push to `main`** of `github.com:swamp2k/noteflow-v2`.
 
-**Pages build output directory is `/public`** â€” root-level files (`wrangler.toml`, `CLAUDE.md`, etc.) and `worker/` are NOT served publicly.
+**Pages build output directory is `public`** (set in `wrangler.toml`) — root-level files (`wrangler.toml`, `AGENTS.md`, `CLAUDE.md`, etc.) and `worker/` are **not** served publicly.
 
 **Manual deployment (fallback only):**
 ```bash
@@ -136,484 +134,236 @@ npx wrangler deploy
 npx wrangler pages deploy public --project-name noteflow-v2 --commit-dirty=true
 ```
 
-**Never use the Cloudflare Dashboard Quick Edit** to deploy the worker. Always use wrangler CLI â€” the dashboard can silently corrupt module format.
+**Android widget (`noteflow-widget/`):**
+- CI: `.github/workflows/widget-build.yml` runs `eas build --platform android --profile preview --non-interactive` on push to `main` touching `noteflow-widget/**` (requires `EXPO_TOKEN` secret), or manually via `workflow_dispatch`.
+- Local scripts (from `noteflow-widget/`):
+  - `npm start` → `expo start`
+  - `npm run android` → `expo run:android`
+  - `npm run build` → `eas build --platform android --profile preview`
 
-The old Pages project `noteflow-frontend-dge` has been decommissioned â€” do not reference it.
+**Deployment rules:**
+- **Never use the Cloudflare Dashboard Quick Edit** to deploy the worker — always use `wrangler` CLI or GitHub auto-deploy (the dashboard can corrupt ES module format).
+- Do not reference the decommissioned Pages project `noteflow-frontend-dge`.
 
 ---
 
-## Cloudflare Resources
+## Cloudflare Resources & Bindings (`wrangler.toml`)
 
-| Resource | Value |
-|----------|-------|
+| Resource | Binding / Value |
+|----------|-----------------|
 | Account ID | `98b26d7882ddf77fcd45529f35b11202` |
-| D1 database | `noteflow` / ID: `075788a4-1d08-458e-9622-e10c561ee481` |
-| R2 bucket | `noteflow-attachments` |
-| Worker name | `noteflow-api` |
-| Pages project | `noteflow-v2` (GitHub-linked, replaces `noteflow-frontend-dge`) |
+| Compatibility Date | `2024-01-01` |
+| D1 Database (`DB`) | `noteflow` / ID: `075788a4-1d08-458e-9622-e10c561ee481` |
+| R2 Bucket (`ATTACHMENTS`) | `noteflow-attachments` |
+| Worker Name | `noteflow-api` (`main = "worker/index.js"`) |
+| Cron Trigger | `crons = ["0 * * * *"]` (hourly) |
+| Pages Project | `noteflow-v2` (output dir: `public`) |
 | GitHub Repository | `github.com:swamp2k/noteflow-v2` |
-| CF Access team | `https://hadus.cloudflareaccess.com` |
+| CF Access Team | `https://hadus.cloudflareaccess.com` |
 | CF Access AUD | `3ec90fd4d44c80d81b5b2e35387ed0160410ea878adb234279738b647bba19b5` |
 
----
-
-## Worker Secrets
-
-```
-TEAM_DOMAIN        = https://hadus.cloudflareaccess.com
-POLICY_AUD         = 3ec90fd4d...b647bba19b5  (CF Access audience tag)
-ANTHROPIC_KEY      = sk-ant-...              (AI features)
-VOYAGE_KEY         = pa-...                  (tag embeddings via voyage-4)
-RESEND_KEY         = re_...                  (email send feature)
-RESEND_FROM        = NoteFlow <noteflow@jeppesen.cc>
-VAPID_PUBLIC_KEY   = BFGSFyPT9QR...          (Web Push â€” set via: echo "..." | npx wrangler secret put VAPID_PUBLIC_KEY)
-VAPID_PRIVATE_KEY  = ncUi3S5y...             (Web Push)
-VAPID_SUBJECT      = mailto:martin@jeppesen.cc
-```
+### Worker Secrets (`npx wrangler secret put <NAME>`)
+- `TEAM_DOMAIN` — Cloudflare Access team URL (`https://hadus.cloudflareaccess.com`)
+- `POLICY_AUD` — CF Access audience tag(s) (comma-separated supported by `verifyJWT`)
+- `ANTHROPIC_KEY` — Anthropic API key (AI autotag, document OCR/extraction, tracker AI, project AI)
+- `VOYAGE_KEY` — Voyage AI key (`voyage-4` tag embeddings)
+- `RESEND_KEY` — Resend API key (email send & task notifications)
+- `RESEND_FROM` — Sender address (defaults to `NoteFlow <noteflow@jeppesen.cc>` in `notifications.js`)
+- `VAPID_PUBLIC_KEY` / `VAPID_PRIVATE_KEY` / `VAPID_SUBJECT` — Web Push VAPID keys and subject (`mailto:martin@jeppesen.cc`)
+- `MIGRATION_KEY` *(optional)* — Bearer override in `worker/index.js` paired with `X-Migration-User` header
 
 ---
 
-## Architecture Rules (Critical â€” Do Not Break These)
+## Architecture Rules (Critical)
 
-### 1. D1 is the source of truth for ALL settings
-Settings are stored as a JSON blob in `user_settings.data`. The browser caches ONLY `theme`, `fontFamily`, `feedMaxWidth`, and `mobileFontSize` in `localStorage` under the key `noteflow_display_prefs` â€” purely for instant boot-time theming. Sensitive keys and all other settings live in D1 only and are never touched by localStorage.
-
-The `saveSettings()` function has a guard: `if (!_settingsLoaded) return;` â€” it refuses to save until `/api/boot` has returned, to prevent overwriting D1 with default values on boot.
-
-### 2. No browser-side API keys
-All AI calls (Anthropic tagging, tracker AI, Voyage embeddings) go through the worker. The browser never calls Anthropic or Voyage directly. The worker proxies Voyage at `POST /api/tags/voyage-embed`.
-
-### 3. Each HTML page is standalone
-`index.html`, `tracker.html`, and `tagcloud.html` are each fully self-contained â€” they have their own settings loading, auth, theme application, and boot sequences. They share CSS from `nav.js` but are otherwise independent. A change to tracker.html cannot break index.html.
-
-### 4. nav.js must not override page functions
-`nav.js` is loaded after the main page script. It uses non-overriding globals:
-```javascript
-if (!window.renderTrackerNav) { window.renderTrackerNav = function(...) {...}; }
-```
-This means if a page defines its own version (tracker.html does for `renderTrackerNav`), nav.js respects it.
-
-### 5. The SW only caches the root path
-The service worker intercepts navigation only for `/` and `/index.html`. Navigation to `/tracker.html` and `/tagcloud.html` must go to the network â€” do not change this or those pages will stop working.
+1. **D1 is the source of truth for ALL settings.**
+   Settings live as JSON in `user_settings.data`. The browser caches **only** `theme`, `fontFamily`, `feedMaxWidth`, and `mobileFontSize` in `localStorage` under `noteflow_display_prefs` for instant boot-time theming. `saveSettings()` / `saveSettingsNow()` enforce `if (!_settingsLoaded) return;` so defaults never overwrite D1 before `/api/boot` completes.
+2. **No browser-side API keys.**
+   All AI calls (Anthropic, Voyage embeddings) are proxied through the worker (`POST /api/tags/voyage-embed`, `POST /api/notes/autotag`, `POST /api/projects/ai`, `POST /api/trackers/:id/ai`).
+3. **Each HTML page is standalone.**
+   `index.html`, `tracker.html`, and `tagcloud.html` have independent boot sequences, settings loading, auth, and theme application. Do not reference `index.html`-only DOM IDs (`#feed`, `#load-more`, `#composer`, `#settings-page`, `main`) from `tracker.html` or `tagcloud.html`.
+4. **`nav.js` must not override page functions.**
+   `nav.js` loads last and defines globals only if absent:
+   ```javascript
+   if (!window.renderTrackerNav) { window.renderTrackerNav = function(...) {...}; }
+   ```
+5. **The Service Worker only caches the root path.**
+   Navigation caching intercepts only `/` and `/index.html` using a **network-first** strategy (with offline cache fallback). Never intercept `/tracker.html` or `/tagcloud.html`, and never switch the shell back to cache-first (cache-first traps users on stale HTML missing newly deployed DOM elements).
 
 ---
 
 ## Auth Flow
 
-1. User visits `notes.jeppesen.cc` â€” Cloudflare Access intercepts, issues `CF_Authorization` cookie (JWT)
-2. Frontend reads cookie: `document.cookie.match(/CF_Authorization=([^;]+)/)`
-3. Frontend sends JWT in every API call: `Authorization: Bearer <jwt>`
-4. Worker's `verifyJWT(token, env)` (in `worker/lib/auth.js`) validates signature using JWKS from `TEAM_DOMAIN`
-5. Worker extracts `userId` from JWT claims (email or aliased user_id)
+1. User visits `notes.jeppesen.cc` — Cloudflare Access intercepts and issues the `CF_Authorization` cookie (JWT).
+2. Frontend reads `CF_Authorization` (or `Cf-Access-Jwt-Assertion`) and sends `Authorization: Bearer <jwt>` on API calls (`public/js/api.js`).
+3. `verifyJWT(request, env)` (`worker/lib/auth.js`) verifies the signature against `${env.TEAM_DOMAIN}/cdn-cgi/access/certs`, checks `exp`, and validates `aud` against `POLICY_AUD`.
+4. `ensureUser(env.DB, claims)` resolves `identity_aliases` (if mapped) or uses `claims.email` as `userId`, inserting into `users` if new.
 
 ---
 
-## Boot Sequence
+## Boot Sequence (`public/js/app.js`)
 
-Every page makes ONE combined boot request on load:
-
-```
+Each page makes one combined boot request on load:
+```text
 GET /api/boot
-â†’ { settings, trackers, version, projectTags }
+→ { settings, trackers, version, projectTags, taskAlertCount }
 ```
+Executed via `Promise.all` in `worker/handlers/user.js` across `user_settings`, `tracker_subjects`, `notes`, `note_tags`, and pending/alert task count.
 
-This replaces 5 separate requests. It runs as `Promise.all` on the worker:
-- `SELECT data FROM user_settings WHERE user_id=?`
-- `SELECT * FROM tracker_subjects WHERE user_id=? ORDER BY created_at`
-- `SELECT MAX(updated_at) FROM notes WHERE user_id=? AND archived=0`
-- `SELECT DISTINCT tag FROM note_tags WHERE user_id=? AND tag LIKE 'project:%'`
+In `public/js/app.js`:
+1. Applies settings (`feedMaxWidth`, `fontFamily`, `theme`, `mobileFontSize`, `showTags`) and caches `DISPLAY_PREF_KEYS` to `localStorage`.
+2. Checks `boot.version` against `getCachedVersion()` and clears `noteflow_notes_cache` if stale.
+3. Populates sidebar (`renderTrackerNav()`, `renderProjectsNav()`) and tasks badge (`updateTasksNavBadge(boot.taskAlertCount || 0)`).
+4. Checks `?q=` search param; otherwise checks URL hash deep-links (priority over `?v=`):
+   - `#/tasks` → switches to `tasks` view
+   - `#/task/<id>` → switches to `tasks` view, calls `openTaskDetail(id)` after 300ms
+   - `#/new-task` → switches to `tasks` view, calls `quickAddTask()` after 300ms
+   - `#/new-note` → stays on notes view, focuses `#composer-textarea` after 300ms
+5. Otherwise restores `?v=` (and `?t=` for tag view). If `currentView === 'tasks'`, hides `#composer` and `#load-more` and calls `renderTasksFeed()`; otherwise calls `loadMemos()` (and `loadProjectConversation(currentTag)` for `project:*` views).
 
-After boot, the frontend (`app.js`):
-1. Applies settings (theme, font, width)
-2. Caches display prefs to localStorage
-3. Checks cache version â€” clears offline cache if stale
-4. Renders sidebar (trackers + project tags) immediately
-5. Checks URL hash for deep links (`#/tasks`, `#/task/<id>`, `#/new-task`, `#/new-note`) â€” these take priority over `?v=` param
-6. Falls back to `?v=` URL param to restore view. If view is `tasks`, calls `renderTasksFeed()`. Otherwise calls `loadMemos()`.
-
-**Hash deep-links** (used by Android widget and PWA shortcuts):
-- `#/tasks` â†’ switches to tasks view
-- `#/task/<id>` â†’ switches to tasks view, then calls `openTaskDetail(id)` after 300ms
-- `#/new-task` â†’ switches to tasks view, then calls `quickAddTask()` after 300ms
-- `#/new-note` â†’ stays on notes view, focuses `#composer-textarea` after 300ms
-
-**Critical:** Never call `loadMemos()` when the view is `tasks`. The tasks feed uses `renderTasksFeed()` (defined in `tasks.js`). `loadMemos()` fetches regular notes and calls `renderFeed()`, which produces an empty or wrong result in the tasks view.
+**Critical:** Never call `loadMemos()` when `currentView === 'tasks'`.
 
 ---
 
 ## Worker Handler Pattern
 
-Each handler module exports a single async function with this signature:
-
+Each handler in `worker/handlers/` exports an async function returning a `Response` or `null`:
 ```javascript
 export async function fooHandler(request, env, ctx, url, path, method, userId, origin) {
   if (path === "/api/foo" && method === "GET") {
-    // ... handle route
     return json({ ... }, 200, origin);
   }
-  return null; // not matched â€” let the next handler try
+  return null;
 }
 ```
+`worker/index.js` calls handlers sequentially; the first non-null response wins, and `index.js` emits the final `404` if none match.
 
-The router in `worker/index.js` calls handlers sequentially; the first non-null response wins.
-
-**Special case â€” `partnerHandler`** is called **twice**:
-1. Before auth: handles the `/partner` page and `/api/partner/:token/*` public routes
-2. After auth: handles `/api/trackers/:id/partner-tokens`
-
-Inside `partnerHandler`, the guard `if (!userId) return null` prevents the auth-required partner-token routes from running pre-auth.
-
-**Special case â€” `widgetHandler`** is also called **twice** (same pattern):
-1. Before auth: handles `GET /api/widget/tasks?token=...` â€” authenticates via widget token, not session
-2. After auth: handles `GET /api/widget/token` (preview), `POST /api/widget/token` (generate), `DELETE /api/widget/token` (revoke)
+**Pre-auth handlers in `worker/index.js`:**
+- `publicHandler`: `/service-worker.js`, `/icon-*.png`, `/pwa/*`, `/api/public/*`
+- `partnerHandler` (called twice — pre-auth and post-auth): pre-auth handles `/partner` and `/api/partner/:token/*`; post-auth handles `/api/trackers/:id/partner-tokens` (guarded by `if (!userId) return null`).
+- `widgetHandler` (called twice — pre-auth and post-auth): pre-auth handles `GET /api/widget/tasks?token=...` and `POST /api/widget/tasks/:id/complete?token=...`; post-auth handles `GET /api/widget/token/full` and `GET/POST/DELETE /api/widget/token` (guarded by `if (!userId) return null`).
+- `icalHandler`: `GET /api/ical/tasks.ics?token=...` (authenticates via `widget_tokens`).
 
 ---
 
-## Frontend JS Module Pattern
+## Frontend JS Module Pattern (`public/js/`)
 
-The `public/js/` files are loaded as plain `<script src>` tags in `index.html` (NOT ES modules). They share the global `window` scope â€” no `import`/`export`. Load order in `index.html` matters only for load-time execution; forward references inside function bodies are fine since all scripts load before any are called.
-
-Script load order in `index.html` (bottom of `<body>`):
-1. `state.js` â€” must be first (defines globals used by all others)
-2. `api.js`, `utils.js`, `cache.js` â€” utilities
-3. `settings.js`, `email.js`, `account.js` â€” feature modules
-4. `composer.js`, `notes.js`, `card.js` â€” core UI
-5. `tasks.js`, `lightbox.js`, `view-nav.js`, `offline.js` â€” UI/UX
-6. `project-ai.js`, `push.js` â€” late feature modules
-7. `app.js` â€” boot sequence (must be last)
+All 17 files in `public/js/` are plain `<script src>` tags in `public/index.html` sharing the global `window` scope (no `import`/`export`). Load order at the bottom of `<body>`:
+1. `state.js` (must be first)
+2. `api.js`, `utils.js`, `cache.js`
+3. `settings.js`, `email.js`, `account.js`
+4. `composer.js?v=27`, `notes.js`, `card.js`
+5. `tasks.js`, `lightbox.js`, `view-nav.js`, `offline.js?v=27`
+6. `project-ai.js`, `push.js`
+7. `app.js` (must be last, followed by `window.NAV_PAGE = 'index'` and `nav.js`)
 
 ---
 
-## Key Frontend Patterns
+## Key Frontend & Feature Patterns
 
-### Settings save guard
-```javascript
-let _settingsLoaded = false;
-function saveSettings() {
-  if (!_settingsLoaded) return; // prevents overwriting D1 before boot completes
-  // ...
-}
-```
+### Attachment paste, upload & PWA share target
+1. **Composer (`composer.js`, `lightbox.js`)**: Paste handler catches clipboard `kind === 'file'` items and calls `addFile()`. Files queue in `pendingImages` and upload via `uploadAttachment()` after the note is saved. File-only notes are allowed, and failed uploads remain pending for retry against the created note.
+2. **Inline note editor (`card.js`)**: Paste on `inlineTextarea` and attach button queue files in `inlinePendingFiles`, previewed via `renderInlinePreviews()` and uploaded on Save.
+3. **Task detail modal (`tasks.js`)**: `openTaskDetail()` renders `task.attachments` in `#td-attachment-list`, supports `#td-attach-btn` / `#td-file-input` and paste on `#td-textarea` (immediate upload), and delete via `DELETE /api/attachments/:id`. Uses `.onclick`/`.onchange`/`.onpaste` assignment to avoid listener stacking.
+4. **Android PWA share target (`service-worker.js` + `offline.js`)**: `POST /share-target` with files stores each share as a multipart `FormData` payload in Cache Storage (`noteflow-shares-v1`) keyed by UUID and redirects (`303`) with `?share=<uuid>`, which `checkSharePending()` claims into the composer. Text-only shares retain direct API posting + IndexedDB offline queue fallback.
 
-### Attachment paste/attach support
-File and image attachments are supported in three places:
+### Targeted card updates & mobile swipe-to-archive
+- For single-note updates/deletes, use `updateCard(memo)` / `removeCard(memoId)` rather than `renderFeed()`.
+- For tasks, `openTaskDetail()` maintains a `liveTask` copy and uses a `MutationObserver` on modal close to replace the card/row via `buildTaskCard(liveTask)` / `buildTaskRow(liveTask, ...)`.
+- Mobile swipe-left-to-archive (`card.js` IIFE): event delegation on `.memo-card`, 80px horizontal threshold (excludes `button, a, input, textarea, select, label`), `touchmove` uses `{ passive: false }` + `e.preventDefault()`, calls `apiPatch('/notes/' + id, { archived: true })`.
 
-1. **Composer (new notes)** â€” paste handler in `lightbox.js` catches any `kind === 'file'` clipboard item (images, PDFs, etc.) and calls `addFile()`. Files queue in `pendingImages` (state.js) and are uploaded via `uploadAttachment()` after the note saves.
+### Note sharing & tags
+- Public notes set `visibility = 'PUBLIC'`.
+- `SHARE_BASE` (`public/js/state.js`) is `https://noteflow-api.jeppesen.cc/api/public/note`, served by `publicHandler` as a self-contained HTML page (CDN `marked.js`, media from `/api/public/attachments/:id`) so CF Access on `notes.jeppesen.cc` never blocks unauthenticated visitors. Keep CF Access **Bypass** (`Everyone`) on `/api/public/*` (and `/api/widget/tasks`, `/api/ical/tasks.ics`, `/partner`, `/api/partner/*`).
+- Special tags in `note_tags`: `project:<name>` (drives Projects sidebar), `hidden`, `starred`, `email-task` (added by inbound email handler).
 
-2. **Inline note editor** (`card.js`) â€” paste handler on `inlineTextarea` catches file clipboard items, pushes to `inlinePendingFiles`. Attach button opens a file picker. Both show previews via `renderInlinePreviews()` (image thumbnails + file chips in `inlinePreviewArea`). Files are uploaded on Save.
+### Offline cache & `localStorage` keys
+- `localStorage` keys: `noteflow_display_prefs` (4 display keys only), `noteflow_notes_cache`, `noteflow_cache_version`, `noteflow_tasks_cache`, `noteflow_task_sort`, `noteflow_task_group`.
+- After saving a note, update cache + version:
+  ```javascript
+  saveNotesCache(allMemos, newVersion);
+  setCachedVersion(Math.max(getCachedVersion(), newVersion));
+  ```
 
-3. **Task detail modal** (`tasks.js`) â€” `openTaskDetail()` renders existing `task.attachments` as chips in `#td-attachment-list`. Attach button (`#td-attach-btn`) + file input (`#td-file-input`) for click-to-upload. Paste handler on `#td-textarea` uploads files immediately. Delete button calls `DELETE /api/attachments/:id`. Uses `.onclick`/`.onchange`/`.onpaste` assignment to prevent stacking on re-open.
+### Tasks, Notifications, Widget & iCal
+- **`settings` keys (D1 `user_settings.data`)**:
+  - Display/feed: `infiniteScroll`, `maxHeight`, `theme`, `attachmentsPerPage`, `feedMaxWidth`, `mobileFontSize`, `fontFamily`, `showTags`
+  - Offline/tagging/email: `offlineDays`, `offlineCacheAttachments`, `tagCategories`, `tagPeople`, `reminderEmail`, `emailMakePublic`, `emailTaskApprovedSenders`, `_semanticCoords`
+  - Tasks & iCal: `tasks_hide_from_main_feed`, `task_subjects`, `tasks_default_subject`, `tasks_show_completed`, `tasks_show_count_badge`, `ical_include_completed`
+  - Notifications: `notif_enabled`, `notif_discord_enabled`, `notif_discord_webhook` (SSRF-guarded to `https://discord.com/api/webhooks/`), `notif_email_enabled`, `notif_email_address`, `notif_push_enabled`
+  - Legacy inert keys (still initialized in `state.js` defaults for migration, unused by UI/worker): `voyageApiKey`, `notif_send_time`, `notif_trigger_due_today`, `notif_trigger_overdue`, `notif_trigger_due_soon` — **do not** restore these to UI or notification logic.
+- **Tasks card & modal (`public/js/tasks.js`)**:
+  - `buildTaskCard()` renders checkbox + title, display-only subject badge (`SUBJECT_PALETTE` hash from `priority`), `dueDateChip()`, notification chip (when both `notif_days_before` and `notif_time` are set), and tags. Clicking the card opens `openTaskDetail()`.
+  - `openTaskDetail()` saves content on blur; `due_date`, `priority` (subject), and `notif_days_before`+`notif_time` on change.
+- **Tasks API (`GET /api/notes`)**: `?is_task=1`, `?completed=1`, `?hide_tasks=1`, `?sort=subject|priority|due_date|title|created|modified|completed`. `PATCH /api/notes/:id/complete` toggles `completed_at` (ISO 8601 TEXT, while `created_at`/`updated_at` are INTEGER Unix seconds).
+- **Per-task cron notifications (`worker/lib/notifications.js`)**: Hourly cron (`0 * * * *`) fires for incomplete, non-archived tasks where `notif_days_before`, `notif_time`, and `due_date` are all non-null and `due_date - notif_days_before` equals today UTC AND `notif_time` hour matches `now.getUTCHours()`.
+- **Widget API (`worker/handlers/widget.js`)**:
+  - `GET /api/widget/tasks?token=<token>&tzoffset=<min>` → `{ tasks: [{ id, title, content, due, due_at, subject, due_label, overdue }] }` (max 20 incomplete non-archived tasks, sorted by `due_date ASC`). Used by `noteflow-widget`, KWGT (`docs/kwgt-setup.md`), and Make.com.
+  - `POST /api/widget/tasks/:id/complete?token=<token>` → `{ ok: true }` (body `{ completed?: boolean }`, defaults `true`).
+  - `GET /api/widget/token` returns `{ exists, preview }`; `GET /api/widget/token/full` returns `{ token }`; `POST /api/widget/token` generates; `DELETE /api/widget/token` revokes.
+- **iCal feed (`worker/handlers/ical.js`)**: `GET /api/ical/tasks.ics?token=<token>` returns tasks with `due_date` (honoring `ical_include_completed`). Must keep `no-cache, no-store` headers; maps `priority` (subject) to `CATEGORIES`, not iCal `PRIORITY`.
 
-Android PWA file shares land in the composer with the original files and any shared text.
-The service worker stores each share as a separate multipart payload in `noteflow-shares-v1`, then redirects with its ID.
-The composer accepts file-only notes and keeps failed uploads pending for a retry against the same note.
-Text-only shares retain the existing auto-save and offline queue.
-
-### Targeted card updates (performance)
-Do NOT call `renderFeed()` for single-note operations. Use:
-```javascript
-updateCard(memo)   // replaces one card DOM node
-removeCard(memoId) // removes one card from DOM
-```
-`renderFeed()` is only for full list rebuilds (view switches, new notes, pagination).
-
-For tasks specifically, use `buildTaskCard(task)` and replace the existing card DOM node directly. `renderTasksFeed()` is only for full task list rebuilds.
-
-### Swipe left to archive (mobile gesture)
-An IIFE at the bottom of `public/js/card.js` attaches `touchstart`/`touchmove`/`touchend` to `document` using event delegation on `.memo-card` elements. Works for both note cards (main feed) and task cards (tasks view).
-
-- Threshold: 80px left swipe (horizontal movement must exceed vertical to avoid scroll conflicts)
-- `touchmove` uses `{ passive: false }` and calls `e.preventDefault()` once a horizontal swipe is confirmed, to block page scroll during the gesture
-- Visual feedback: card translates with finger; background turns `#fde8e8` at threshold
-- On release past threshold: card flies out left + fades, then `apiPatch('/notes/:id', { archived: true })` is called
-- On API error: card snaps back; on release before threshold: card snaps back
-- Does NOT fire when touching `button, a, input, textarea, select, label` elements
-
-### Note sharing
-A note is made public by setting `visibility='PUBLIC'` on the notes row. The share dialog (`openShareModal` in `card.js`) generates a link using:
-```javascript
-const SHARE_BASE = 'https://noteflow-api.jeppesen.cc/api/public/note';
-// share URL: SHARE_BASE + '/' + memo.id
-```
-
-That URL is served by `publicHandler` (before auth) at `GET /api/public/note/:id`. The route returns a **self-contained HTML page** â€” marked.js loaded from CDN, note content embedded inline, images/video/audio rendered via `<img>`/`<video>`/`<audio>` tags pointing to `/api/public/attachments/:id`. No dependency on Cloudflare Pages static assets, so CF Access never blocks the page for unauthenticated visitors.
-
-The `/api/public/*` paths on `noteflow-api.jeppesen.cc` must have a CF Access **Bypass** policy (Everyone) â€” already configured. Do not move share links to `notes.jeppesen.cc`; CF Access there protects all static assets and would block unauthenticated JS loads.
-
-### Tag system
-Tags are strings in `note_tags`. Special prefixes:
-- `project:name` â€” assigns a note to a project
-- `hidden` â€” hides from main feed
-- `starred` â€” starred (UI hidden but preserved in data)
-
-Projects sidebar derives from `DISTINCT tag WHERE tag LIKE 'project:%'` â€” no separate table.
-
-### Offline cache
-```javascript
-const NOTES_CACHE_KEY     = 'noteflow_notes_cache';
-const NOTES_CACHE_VERSION = 'noteflow_cache_version';
-```
-After every note save, update the version:
-```javascript
-saveNotesCache(allMemos, newVersion);
-setCachedVersion(Math.max(getCachedVersion(), newVersion));
-```
-
-### Tasks feature state (state.js)
-```javascript
-let taskSortOrder = localStorage.getItem('noteflow_task_sort') || 'due_date';
-// 'subject' | 'due_date' | 'title' | 'created' | 'modified'
-let taskGroupBy = localStorage.getItem('noteflow_task_group') || 'none';
-// 'none' | 'subject' | 'due_date' | 'title' | 'created' | 'modified'
-let tasksOverlayOpen = false;
-```
-`taskSortOrder` and `taskGroupBy` are stored in localStorage (not D1) because they are transient UI preferences, not user settings.
-
-`settings` object keys for tasks and notifications:
-```
-tasks_hide_from_main_feed, task_subjects, tasks_default_subject, tasks_show_completed, tasks_show_count_badge
-ical_include_completed
-notif_enabled
-notif_discord_enabled, notif_discord_webhook
-emailTaskApprovedSenders
-notif_email_enabled, notif_email_address
-notif_push_enabled
-```
-
-Removed keys (no longer used): `notif_send_time`, `notif_trigger_due_today`, `notif_trigger_overdue`, `notif_trigger_due_soon` â€” these were replaced by per-task notification fields on the notes table.
-
-### Task card layout (`buildTaskCard` in tasks.js)
-```
-[ checkbox ] [ title (first line of content)         ]
-[ subject badge ] [ due date chip ] [ ðŸ”” notif chip ]
-[ tags (optional) ]
-```
-- Subject badge, due date chip, and notification chip are **display only** â€” no click handlers, no inline editing on the card.
-- Subject badge color is derived deterministically from the subject name via `SUBJECT_PALETTE` hash. Shows "No subject" when unset.
-- Due date chip uses `dueDateChip()` (display only); only rendered when a due date is set.
-- Notification chip only rendered when `notif_days_before` and `notif_time` are both set.
-- Clicking or tapping **anywhere** on the card (except the checkbox) opens the task detail modal. Card handler uses `e.target.closest('input, button, a')` to exclude the checkbox (which also calls `e.stopPropagation()`).
-- No Edit/Archive action buttons on the card. No inline editing â€” all edits happen in the detail modal.
-- After `openTaskDetail` closes, a `MutationObserver` rebuilds the card from the updated `liveTask` object, so changes in the modal are immediately reflected without re-rendering the whole feed.
-
-### Task detail modal (openTaskDetail in tasks.js)
-Fields and their save behaviour:
-- **Content** (textarea) â€” saves on blur
-- **Due date** (`#td-due-date`) â€” saves on change
-- **Subject** (`#td-subject`) â€” dynamically populated from `settings.task_subjects`; saves on change (stored in `priority` DB column as TEXT)
-- **Notification days** (`#td-notif-days`) + **time** (`#td-notif-time`) â€” both saved together on either field's change event, writing `notif_days_before` and `notif_time` to D1
-
-A `liveTask` copy is maintained inside `openTaskDetail`. Each save handler updates `liveTask` as well as calling `saveTaskFields`. When the modal's `open` class is removed, the `MutationObserver` fires and rebuilds the task card and overlay row from `liveTask`.
-
-### Tasks API query params (`GET /api/notes`)
-- `?is_task=1` â€” return only tasks with `completed_at IS NULL`
-- `?completed=1` â€” combined with `is_task=1`, return completed tasks
-- `?hide_tasks=1` â€” exclude tasks from main notes feed (appended client-side when `settings.tasks_hide_from_main_feed` is true)
-- `?sort=subject` â€” alphabetical by `priority` column, NULLs last; secondary sort by due_date then created_at
-- `?sort=due_date` â€” due date ASC (NULLs last), then created_at DESC
-- `?sort=title` â€” alphabetical by content (first line), then created_at DESC
-- `?sort=created` â€” created_at DESC (default)
-- `?sort=modified` â€” updated_at DESC
-- `?sort=completed` â€” completed_at DESC (used for the completed tasks list)
-
-`PATCH /api/notes/:id/complete` â€” sets `completed_at` to current ISO timestamp or `null`. Note: `completed_at` is TEXT ISO 8601, while `created_at`/`updated_at` are INTEGER Unix seconds â€” intentional, documented in `schema.sql`.
-
-### Per-task notifications (notifications.js)
-The cron (`0 * * * *`) queries tasks where `notif_days_before IS NOT NULL AND notif_time IS NOT NULL`. For each, it calculates `notification_date = due_date âˆ’ notif_days_before days` and fires if `notification_date == today` AND `UTC hour == notif_time hour`. Notifications go out via the channels enabled in user settings (email/Discord/push). There is no global "send at" time â€” timing is entirely per-task.
-
-### D1 table: push_subscriptions
-```sql
-push_subscriptions (id TEXT PK, user_id TEXT, endpoint TEXT UNIQUE,
-                    p256dh TEXT, auth_key TEXT, created_at INTEGER)
-```
-`/api/push/vapid-key` returns only `{ publicKey }` â€” never exposes `p256dh` or `auth_key` to the client.
-
-### D1 table: widget_tokens
-```sql
-widget_tokens (token TEXT PK, user_id TEXT NOT NULL, created_at INTEGER NOT NULL)
-```
-One token per user. Generated via `POST /api/widget/token` (requires session auth); revoked via `DELETE /api/widget/token`. Used by `GET /api/widget/tasks?token=<token>` (public, pre-auth). The GET endpoint returns only a `preview` (first8â€¦last4) â€” the full token is shown once on generation.
-
-`GET /api/widget/tasks` returns `{ tasks: [{ id, title, content, due, due_at, subject, due_label, overdue }] }` (max 20, incomplete + non-archived, sorted by due_date ASC). `content` is the full task text (used by Make.com to populate Google Tasks notes). `due_label`/`overdue` are server-computed display fields mirroring `formatDue()`/`isOverdue()` in `noteflow-widget/widget/tasksBridge.ts`, added for header-less clients like KWGT that can't easily do date math. They honor an optional `?tzoffset=<minutes-from-UTC>` param (default 0=UTC) so today/tomorrow/overdue align with the caller's local day. The React widget ignores `due_label`/`overdue`/`content`.
-
-`POST /api/widget/tasks/:id/complete?token=<token>` — public, widget-token auth. Body: `{ "completed": true|false }` (defaults to `true` if omitted). Sets or clears `completed_at` on the task. Returns `{ ok: true }`. Used by Make.com to sync Google Tasks completions back to NoteFlow without requiring a session JWT.
-
-**D1 migration required** (not auto-run):
-```bash
-npx wrangler d1 execute noteflow --command "CREATE TABLE IF NOT EXISTS widget_tokens (token TEXT PRIMARY KEY, user_id TEXT NOT NULL, created_at INTEGER NOT NULL);"
-```
-
-### Cron trigger
-`wrangler.toml` has `[triggers] crons = ["0 * * * *"]`. `worker/index.js` exports `scheduled(event, env, ctx)` which calls `runTaskNotifications(env)` from `worker/lib/notifications.js`. The handler runs every hour and fires notifications for tasks whose per-task `notif_days_before` + `notif_time` matches the current date and UTC hour.
+### Android Widget Specifics (`noteflow-widget/`)
+- AsyncStorage keys: `noteflow_api_url` (API base), `noteflow_app_url` (PWA base for deep links `#/task/:id`, `#/new-task`, `#/tasks`), `noteflow_token`, `noteflow_url` (legacy fallback kept in sync), `noteflow_text_size` (`'small' | 'medium' | 'large'`), `noteflow_widget_tasks_cache` (fallback cache so offline/errors don't blank the widget).
+- Refresh behavior: WorkManager periodic task (`expo-background-task`, ~30m `minimumInterval`) registered on Save & Test and re-ensured in `_layout.tsx` on app open, plus a header `↺` (`WIDGET_REFRESH`) button on `TasksWidget.tsx` and pull-to-refresh connectivity test on the setup screen (`index.tsx`). Battery optimization should be set to Unrestricted on Android for reliable background wakeups.
 
 ---
 
-## D1 Schema â€” notes table task columns
+## `nav.js`, `tracker.html`, and `tagcloud.html` Contracts
 
+- **`nav.js`**: Each page provides `<aside id="sidebar"></aside>`, sets `window.NAV_PAGE = 'index' | 'tracker' | 'tagcloud'`, loads `/nav.js`, and after boot calls `renderTrackerNav(...)`, `renderProjectsNav(...)`, and `initCollapsibleSections()`. `index.html` also relies on `initNavItems()`.
+- **`tracker.html`**: Defines global `let trackers = []` before `renderTrackerNav()`. Supports `?id=<tracker_id>` (`switchToTracker(tr)`) and `?new=1` (`openNewTrackerModal()`). `leaveTrackerView()` is a no-op in standalone mode.
+- **`tagcloud.html`**: Defines `SPECIAL_TAGS = ['hidden', 'starred']` locally. Calls worker proxy `POST /api/tags/voyage-embed` via `voyageEmbed()`. Layout uses `#tag-cloud-page` (`display: flex !important`). Lazy-loads D3 via `loadD3()` for `buildForceGraph()`, `buildSemanticGraph()`, and `tcIndexTags()`.
+
+---
+
+## D1 Schema & Query Patterns (`schema.sql`)
+
+Key tables in `schema.sql`: `users`, `notes`, `note_tags`, `attachments`, `document_index`, `tag_embeddings`, `user_settings`, `tracker_subjects`, `tracker_notes`, `tracker_conversations`, `tracker_share_tokens`, `tracker_partner_conversations`, `project_ai_conversations`, `widget_tokens`, `push_subscriptions` (plus `identity_aliases` queried in `worker/lib/auth.js`).
+
+Task columns on `notes`:
 ```sql
 is_task           INTEGER NOT NULL DEFAULT 0,
 due_date          TEXT,           -- ISO 8601 date "YYYY-MM-DD", nullable
-priority          TEXT,           -- subject/category label (user-defined), NULL=none; repurposed from INTEGER â€” SQLite stores TEXT here
+priority          TEXT,           -- user-defined subject/category label, NULL=none (column stores TEXT)
 completed_at      TEXT,           -- ISO 8601 datetime, NULL=incomplete
 notif_days_before INTEGER,        -- days before due_date to notify (0=on day), NULL=disabled
 notif_time        TEXT            -- "HH:MM" UTC, NULL=disabled
 ```
 
-Both `notif_days_before` and `notif_time` must be non-null for a notification to fire. Setting either to null disables the notification for that task.
+D1 migrations are **never auto-run** — apply schema changes manually with `npx wrangler d1 execute noteflow --command "..."`.
 
----
-
-## nav.js Contract
-
-Each page must:
-```html
-<aside id="sidebar"></aside>  <!-- empty placeholder â€” nav.js fills it -->
-<script>window.NAV_PAGE = 'index'; /* or 'tracker' or 'tagcloud' */</script>
-<script src="/nav.js"></script>
-```
-
-After boot, each page calls:
-```javascript
-renderTrackerNav(trackers);          // populate tracker list in sidebar
-renderProjectsNav(boot.projectTags); // populate project list in sidebar
-initCollapsibleSections();           // wire collapse/expand on section headers
-```
-
-On `index.html`, also call (after nav.js loads):
-```javascript
-initNavItems(); // wires data-view button click handlers
-```
-This is called automatically by nav.js via `if (typeof window.initNavItems === 'function') window.initNavItems()`.
-
----
-
-## tracker.html Specifics
-
-- `trackers` is a global `let trackers = []` â€” set it before calling `renderTrackerNav()`
-- `switchToTracker(tr)` â€” loads a tracker in-page. It does NOT reference `#feed`, `#load-more`, etc. (those don't exist here). It updates the title, color dot, sidebar highlight, and URL param
-- `leaveTrackerView()` â€” no-op in standalone mode (navigation happens via sidebar `<a>` links)
-- URL param `?id=<tracker_id>` â€” boot reads this and calls `switchToTracker(tr)` automatically
-- URL param `?new=1` â€” boot calls `openNewTrackerModal()` automatically
-
----
-
-## tagcloud.html Specifics
-
-- `SPECIAL_TAGS = ['hidden', 'starred']` is defined locally â€” never put it in a shared file
-- `voyageEmbed(texts, inputType)` calls the worker proxy, NOT Voyage directly
-- The tag cloud page is always visible (`display: flex !important`) â€” there's no toggling
-- Page layout: `#tag-cloud-page` is `position: fixed; left: var(--sidebar-w); top: 0; right: 0; bottom: 0`
-- Three views: `buildForceGraph()`, `buildSemanticGraph()`, embeddings via `tcIndexTags()`
-- d3.js is lazy-loaded on first graph render via `loadD3()`
-
----
-
-## D1 Patterns
-
-```javascript
-// Read single row
-const row = await env.DB.prepare("SELECT ... FROM ... WHERE id=?").bind(id).first();
-
-// Read multiple rows
-const { results } = await env.DB.prepare("SELECT ...").bind(param).all();
-
-// Write
-await env.DB.prepare("INSERT INTO ... VALUES (?,?)").bind(a, b).run();
-
-// Batch write
-await env.DB.batch([
-  env.DB.prepare("INSERT ...").bind(...),
-  env.DB.prepare("UPDATE ...").bind(...),
-]);
-```
-
-### Prompt caching
-Anthropic calls use `anthropic-beta: prompt-caching-2024-07-31` with `cache_control: { type: "ephemeral" }` on system prompts â€” this saves cost on multi-turn tracker conversations.
+Anthropic tracker/partner calls (`worker/lib/ai.js`) use `anthropic-beta: prompt-caching-2024-07-31` with `cache_control: { type: "ephemeral" }` on system context blocks.
 
 ---
 
 ## Common Mistakes to Avoid
 
-1. **Never call `renderFeed()` inside a for loop or after every single note update.** Use `updateCard(memo)` instead.
-
-2. **Never write to `localStorage` with settings data.** Only `noteflow_display_prefs` (the 4 display keys) goes to localStorage. Everything else stays in D1.
-
-3. **Never reference index.html-only DOM elements from tracker.html or tagcloud.html.** Elements like `#feed`, `#load-more`, `#composer`, `#settings-page`, `main` do not exist in the standalone pages.
-
-4. **Never let the SW intercept `/tracker.html` or `/tagcloud.html` navigation.** The SW only caches `/` and `/index.html`.
-
-5. **Never define a function in nav.js that overrides an existing page function.** Always use the non-overriding pattern: `if (!window.fn) { window.fn = function() {...}; }`
-
-6. **Never fire `saveSettings()` before `_settingsLoaded = true`.** The guard exists for a reason â€” without it, a race condition on boot wipes D1 settings with defaults.
-
-7. **Never add a `VOYAGE_KEY` input to the settings UI.** The key is a worker secret. The settings field `voyageApiKey` still exists in the object for migration but is inert.
-
-8. **Never add `export`/`import` to `public/js/*.js` files.** They are plain scripts sharing global scope â€” not ES modules. Adding module syntax will break them.
-
-9. **When editing a worker handler, return `null` for unmatched routes** â€” do not return a 404 from inside a handler. The router in `worker/index.js` emits the final 404.
-
-10. **Never remove the `tasks-overlay-open` body class toggle from `openTasksOverlay()`/`closeTasksOverlay()`.** The toast (`#toast`, fixed at `bottom: 24px`) overlaps the tasks bottom-sheet on mobile. CSS in `index.html` uses `body.tasks-overlay-open #toast` to reposition the toast to `top: 20px` when the overlay is open. Removing the toggle breaks toast visibility during task operations.
-
-11. **Never call `loadMemos()` when the current view is `tasks`.** The tasks feed uses `renderTasksFeed()`. Calling `loadMemos()` on the tasks view fetches regular notes and `renderFeed()` renders nothing useful. The boot sequence in `app.js` already handles this â€” preserve the `if (currentView === 'tasks')` branch.
-
-12. **Never add `notif_send_time` or `notif_trigger_*` settings fields back.** These were intentionally removed â€” per-task notification scheduling via `notif_days_before` + `notif_time` on the note replaces them entirely. The settings UI only has the channels (email/Discord/push) and the master `notif_enabled` toggle.
-
-13. **When bumping the service worker version, update it in two places:** the comment on line 1 (`// NoteFlow Service Worker vN`) and the `CACHE_NAME` constant. Also update the version reference in this file's Repository Structure section.
-
-14. **Never add Cache-Control headers that allow CDN caching on `/api/ical/tasks.ics`.** The response must be `no-cache, no-store`. Calendar clients manage their own poll schedule; CDN caching would serve stale task data. The ICS feed authenticates via the existing `widget_tokens` table (`?token=...`), runs pre-auth in `index.js`, and only emits tasks that have a `due_date`. The `priority` column (a TEXT subject label here) is emitted as `CATEGORIES`, not iCal `PRIORITY`.
-
-15. **The service worker exists as THREE copies that must be kept byte-identical:** `/service-worker.js` (repo root, marked as "source"), `/public/service-worker.js` (the one actually served by Cloudflare Pages at `notes.jeppesen.cc/service-worker.js`, since the browser registers it via the relative path `/service-worker.js`), and the `SERVICE_WORKER_JS` template string inside `worker/handlers/public.js` (served at `GET /service-worker.js` on the Worker's own domain). These had drifted out of sync before (one was 2 versions behind and missing the push-notification handlers entirely). Whenever you edit the service worker, update all three, then re-run `node --check worker/handlers/public.js` to confirm the embedded copy is still valid JS-in-a-template-string.
-
-16. **The root-path navigation cache strategy must be network-first, not cache-first.** Cache-first (`caches.match('/').then(cached => cached || fetch(request))`) means the cached shell HTML is served forever once cached, and is only refreshed when the service worker file itself changes bytes (triggering reinstall). Since `index.html`'s markup can change on a normal deploy without `service-worker.js` changing, cache-first silently serves a stale DOM indefinitely — e.g. a stale shell missing a newly-added modal field (`#td-subject`) caused `openTaskDetail` to throw on `null.innerHTML` and the task modal would never open, until the user did a hard-refresh (which bypasses the SW). Always fetch the network first for the shell, falling back to the cache only on fetch failure (offline).
+1. **Never call `renderFeed()` in a loop or after single-note updates** — use `updateCard(memo)` / `removeCard(memoId)`.
+2. **Never store settings in `localStorage`** — only `noteflow_display_prefs` (the 4 display keys) belongs there.
+3. **Never reference `index.html`-only DOM IDs from `tracker.html` or `tagcloud.html`**.
+4. **Never let the Service Worker intercept `/tracker.html` or `/tagcloud.html`**, and **never switch `/` navigation away from network-first**.
+5. **Keep all 3 Service Worker copies byte-identical** (`/service-worker.js`, `/public/service-worker.js`, and `SERVICE_WORKER_JS` in `worker/handlers/public.js`), bump both the line-1 comment and `CACHE_NAME`, and run `node --check worker/handlers/public.js` after editing.
+6. **Never define a function in `nav.js` that overwrites a page-defined global** — use `if (!window.fn) { ... }`.
+7. **Never call `saveSettings()` before `_settingsLoaded = true`**.
+8. **Never expose `VOYAGE_KEY` or other secrets in the UI** (`voyageApiKey` in `state.js` is inert).
+9. **Never add `export`/`import` to `public/js/*.js`** (they are plain global scripts).
+10. **Return `null` for unmatched routes in worker handlers** — `worker/index.js` returns the 404.
+11. **Preserve the `tasks-overlay-open` body class toggle** in `openTasksOverlay()`/`closeTasksOverlay()` so `#toast` repositions to `top: 20px` on mobile.
+12. **Never call `loadMemos()` when `currentView === 'tasks'`** — use `renderTasksFeed()`.
+13. **Never re-enable `notif_send_time` or `notif_trigger_*`** — notifications are strictly per-task (`notif_days_before` + `notif_time`).
+14. **Never allow CDN caching on `/api/ical/tasks.ics`** — keep `no-cache, no-store`.
+15. **Never return `p256dh` or `auth_key` from `/api/push/vapid-key`** — only `{ publicKey }`.
 
 ---
 
-## Testing Checklist After Any Change
+## Verification Checklist After Any Change
 
-- [ ] Syntax-check all modified worker JS: `node --check worker/index.js && node --check worker/lib/*.js && node --check worker/handlers/*.js`
-- [ ] Settings save and persist across page reload
-- [ ] Theme applies immediately on boot (no flash of wrong theme)
-- [ ] Trackers load in sidebar on all three pages
-- [ ] Clicking a tracker in sidebar opens it (tracker.html only â€” other pages link to tracker.html)
-- [ ] Tag Cloud renders graph on page load
-- [ ] Projects appear in sidebar without reloading
-- [ ] Inline note edit preserves existing tags (including starred, hidden, project:*)
-- [ ] Archive and delete remove the card without full re-render
-- [ ] Service worker does not intercept tracker.html or tagcloud.html navigation
-- [ ] Tasks view: F5 refresh shows tasks (not empty feed)
-- [ ] Tasks view: changing priority/date/notification in modal updates the card immediately on close
-- [ ] Tasks view: notification chip appears on card when notif_days_before + notif_time are set
-- [ ] `npx wrangler deploy` succeeds without errors
-
----
-
-## File Reference (May 2026)
-
-| File | Role |
-|------|------|
-| `worker/index.js` | Router + `scheduled()` cron export |
-| `worker/lib/utils.js` | Shared utilities (nanoid, CORS, JSON helpers) |
-| `worker/lib/auth.js` | JWT verification + user resolution |
-| `worker/lib/ai.js` | AI + embedding helpers (Anthropic, Voyage) |
-| `worker/lib/notifications.js` | Per-task notification cron (fires on notif_days_before + notif_time match) |
-| `worker/handlers/public.js` | Shared note HTML page, service worker JS, icons, manifest, public API routes |
-| `worker/handlers/*.js` | 11 route handler modules total |
-| `schema.sql` | D1 schema reference (never auto-run) |
-| `public/index.html` | Main app shell (no inline JS) |
-| `public/js/state.js` | Global state (must load first); defines `SHARE_BASE` |
-| `public/js/tasks.js` | Tasks feed, overlay, detail modal, card/row builders, quick-add |
-| `public/js/push.js` | Web Push subscription management |
-| `public/js/project-ai.js` | Project AI panel |
-| `public/js/app.js` | Boot sequence (must load last) |
-| `public/js/*.js` | 17 frontend modules total (plain scripts, shared scope) |
-| `public/service-worker.js` | Offline queue + push notification handler (v27) |
-
-
----
-
-## Session Coordination
-
-- Read `NOW.md` at the start of each session.
-- Update `NOW.md` before ending every session, preserving relevant existing content.
-- Whenever either root instruction file (`AGENTS.md` or `CLAUDE.md`) changes, update both files so their contents remain identical.
-- Leave nested instruction files unchanged unless the user explicitly directs otherwise.
+- [ ] Syntax-check all worker JS: `node --check worker/index.js && node --check worker/lib/*.js && node --check worker/handlers/*.js`
+- [ ] Verify service worker copies match: `diff -u service-worker.js public/service-worker.js` (and matches `SERVICE_WORKER_JS` in `worker/handlers/public.js`)
+- [ ] If touching `noteflow-widget/`, run `npx tsc --noEmit` inside `noteflow-widget/`
+- [ ] Settings save and persist across page reload; theme applies on boot without flash
+- [ ] Trackers and projects load in sidebar across all three pages (`index.html`, `tracker.html`, `tagcloud.html`)
+- [ ] Tasks view survives F5 refresh; modal edits update cards via `MutationObserver`; notification chip renders when configured
+- [ ] Service worker does not intercept `tracker.html` or `tagcloud.html`
+- [ ] `npx wrangler deploy` (if manually deploying worker) succeeds without errors
